@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const net = require('net');
+const tls = require('tls');
 const crypto = require('crypto');
 const path = require('path');
 const os = require('os');
@@ -462,7 +464,9 @@ function resolveTarget(requestPath) {
 function forwardHttp(req, res, targetPort) {
   traffic.active += 1;
   req.on('data', chunk => { traffic.uploaded += chunk.length; });
-  const upstream = http.request({ hostname: '127.0.0.1', port: targetPort, path: req.url, method: req.method, headers: req.headers, timeout: 3600000 }, upstreamRes => { res.writeHead(upstreamRes.statusCode, upstreamRes.headers); upstreamRes.on('data', chunk => { traffic.downloaded += chunk.length; }); upstreamRes.pipe(res); });
+  const upstream = remoteXray
+    ? https.request({ hostname: remoteXray.host, port: remoteXray.port, servername: remoteXray.host, path: req.url, method: req.method, headers: req.headers, timeout: 3600000 }, upstreamRes => { res.writeHead(upstreamRes.statusCode, upstreamRes.headers); upstreamRes.on('data', chunk => { traffic.downloaded += chunk.length; }); upstreamRes.pipe(res); })
+    : http.request({ hostname: '127.0.0.1', port: targetPort, path: req.url, method: req.method, headers: req.headers, timeout: 3600000 }, upstreamRes => { res.writeHead(upstreamRes.statusCode, upstreamRes.headers); upstreamRes.on('data', chunk => { traffic.downloaded += chunk.length; }); upstreamRes.pipe(res); });
   upstream.on('timeout', () => upstream.destroy());
   upstream.on('error', error => { recordLog(`Proxy error: ${error.message}`); if (!res.headersSent) res.writeHead(502); res.end('Bad gateway'); });
   upstream.on('close', () => { traffic.active = Math.max(0, traffic.active - 1); });
@@ -634,7 +638,9 @@ const server = http.createServer(async (req, res) => {
   if (targetPort) return forwardHttp(req, res, targetPort);
   res.writeHead(404).end('Not found');
 });
-server.on('upgrade', (req, socket, head) => { const targetPort = resolveTarget(req.url.split('?')[0]); if (!targetPort) return socket.destroy(); traffic.active += 1; const upstream = net.connect(targetPort, '127.0.0.1', () => { let request = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`; for (let i = 0; i < req.rawHeaders.length; i += 2) request += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`; upstream.write(`${request}\r\n`); if (head.length) upstream.write(head); socket.on('data', chunk => { traffic.uploaded += chunk.length; }); upstream.on('data', chunk => { traffic.downloaded += chunk.length; }); socket.pipe(upstream).pipe(socket); }); upstream.setTimeout(3600000); upstream.on('error', error => { recordLog(`WebSocket proxy error: ${error.message}`); socket.destroy(); }); upstream.on('close', () => { traffic.active = Math.max(0, traffic.active - 1); }); socket.on('error', () => upstream.destroy()); });
+server.on('upgrade', (req, socket, head) => { const targetPort = resolveTarget(req.url.split('?')[0]); if (!targetPort) return socket.destroy(); traffic.active += 1; const upstream = remoteXray
+  ? tls.connect({ host: remoteXray.host, port: remoteXray.port, servername: remoteXray.host }, () => { let request = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`; for (let i = 0; i < req.rawHeaders.length; i += 2) request += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`; upstream.write(`${request}\r\n`); if (head.length) upstream.write(head); socket.on('data', chunk => { traffic.uploaded += chunk.length; }); upstream.on('data', chunk => { traffic.downloaded += chunk.length; }); socket.pipe(upstream).pipe(socket); })
+  : net.connect(targetPort, '127.0.0.1', () => { let request = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`; for (let i = 0; i < req.rawHeaders.length; i += 2) request += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`; upstream.write(`${request}\r\n`); if (head.length) upstream.write(head); socket.on('data', chunk => { traffic.uploaded += chunk.length; }); upstream.on('data', chunk => { traffic.downloaded += chunk.length; }); socket.pipe(upstream).pipe(socket); }); upstream.setTimeout(3600000); upstream.on('error', error => { recordLog(`WebSocket proxy error: ${error.message}`); socket.destroy(); }); upstream.on('close', () => { traffic.active = Math.max(0, traffic.active - 1); }); socket.on('error', () => upstream.destroy()); });
 function shutdown(signal) { server.close(() => { if (xray) xray.kill('SIGTERM'); fs.rmSync(configPath, { force: true }); process.exit(0); }); setTimeout(() => process.exit(1), 10000).unref(); console.log(`Received ${signal}; shutting down`); }
 process.on('SIGTERM', () => shutdown('SIGTERM')); process.on('SIGINT', () => shutdown('SIGINT'));
 server.listen(port, '0.0.0.0', () => { console.log(`Listening on ${port}`); console.log(`Dashboard: /dashboard`); });
