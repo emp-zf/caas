@@ -36,6 +36,13 @@ let networkCacheAt = 0;
 let networkInflight = null;
 const NETWORK_CACHE_TTL_MS = 30000;
 const port = Number(process.env.PORT || 3000);
+const remoteXray = (() => {
+  const value = process.env.XRAY_REMOTE || '';
+  if (!value) return null;
+  const match = value.match(/^([a-zA-Z0-9.-]+)(?::(\d{1,5}))?$/);
+  if (!match) return null;
+  return { host: match[1], port: Number(match[2]) || 443 };
+})();
 const defaultUuid = '769c35e2-2cad-44db-8df3-784b2d634079';
 const xhttpObfsPath = '/ecb6011c87';
 const configuredConfigFile = process.env.GATEWAY_CONFIG_FILE || path.join(__dirname, 'data', 'gateway-config.json');
@@ -124,6 +131,7 @@ const configPath = path.join('/tmp', `xray-${process.pid}.json`);
 const xrayPath = process.env.XRAY_BIN || path.join(__dirname, 'bin', 'xray');
 let xray;
 function startXray() {
+  if (remoteXray) return recordLog(`Remote tunnel mode: xray not spawned locally; tunnel at ${remoteXray.host}:${remoteXray.port}`);
   fs.writeFileSync(configPath, JSON.stringify(xrayConfig(), null, 2), { mode: 0o600 });
   if (fs.existsSync(xrayPath)) {
     let pinned = '';
@@ -158,6 +166,7 @@ function startXray() {
   xray.on('exit', (code, signal) => { recordLog(`Xray exited: code=${code}, signal=${signal}`); xray = null; });
 }
 function restartXray() {
+  if (remoteXray) return;
   if (xray) xray.kill('SIGTERM');
   xray = null;
   startXray();
@@ -168,17 +177,18 @@ function publicHost(req) {
   return (req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim().split(':')[0];
 }
 function buildUris(req) {
-  const host = publicHost(req);
+  const host = remoteXray ? remoteXray.host : publicHost(req);
+  const port = remoteXray ? remoteXray.port : 443;
   const encoded = value => encodeURIComponent(value);
   const label = 'Xray Gateway';
-  const vmess = Buffer.from(JSON.stringify({ v: '2', ps: label, add: host, port: '443', id: gatewayConfig.uuid, aid: '0', scy: 'none', net: 'ws', type: 'none', host, path: gatewayConfig.paths.vmess, tls: 'tls', sni: host })).toString('base64');
+  const vmess = Buffer.from(JSON.stringify({ v: '2', ps: label, add: host, port: String(port), id: gatewayConfig.uuid, aid: '0', scy: 'none', net: 'ws', type: 'none', host, path: gatewayConfig.paths.vmess, tls: 'tls', sni: host })).toString('base64');
   return {
-    vless: `vless://${gatewayConfig.uuid}@${host}:443?encryption=none&security=tls&type=ws&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.vless)}#${encoded(label + ' VLESS')}`,
+    vless: `vless://${gatewayConfig.uuid}@${host}:${port}?encryption=none&security=tls&type=ws&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.vless)}#${encoded(label + ' VLESS')}`,
     vmess: `vmess://${vmess}`,
-    trojan: `trojan://${gatewayConfig.uuid}@${host}:443?security=tls&type=ws&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.trojan)}#${encoded(label + ' Trojan')}`,
-    ss: `ss://${Buffer.from(`aes-128-gcm:${gatewayConfig.uuid}`).toString('base64url')}@${host}:443/?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bpath%3D${encoded(gatewayConfig.paths.ss)}%3Bhost%3D${encoded(host)}#${encoded(label + ' Shadowsocks')}`,
-    xhttp: `vless://${gatewayConfig.uuid}@${host}:443?encryption=none&security=tls&type=xhttp&mode=auto&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.xhttp)}#${encoded(label + ' XHTTP')}`,
-    xhttpObfs: `vless://${gatewayConfig.uuid}@${host}:443?encryption=none&security=tls&type=xhttp&mode=auto&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.xhttpObfs)}&xPaddingBytes=${encoded('100-1000')}&scMaxBufferedPosts=30&scStreamUpServerSecs=${encoded('20-80')}&xPaddingObfsMode=1&xPaddingMethod=tokenish&xPaddingPlacement=cookie&xPaddingKey=bm_sv&sessionIDPlacement=cookie&sessionIDKey=bm_uid&sessionIDTable=Base62&sessionIDLength=${encoded('12-20')}&seqPlacement=header&seqKey=X-Request-Id#${encoded(label + ' XHTTP-Obfs')}`
+    trojan: `trojan://${gatewayConfig.uuid}@${host}:${port}?security=tls&type=ws&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.trojan)}#${encoded(label + ' Trojan')}`,
+    ss: `ss://${Buffer.from(`aes-128-gcm:${gatewayConfig.uuid}`).toString('base64url')}@${host}:${port}/?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bpath%3D${encoded(gatewayConfig.paths.ss)}%3Bhost%3D${encoded(host)}#${encoded(label + ' Shadowsocks')}`,
+    xhttp: `vless://${gatewayConfig.uuid}@${host}:${port}?encryption=none&security=tls&type=xhttp&mode=auto&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.xhttp)}#${encoded(label + ' XHTTP')}`,
+    xhttpObfs: `vless://${gatewayConfig.uuid}@${host}:${port}?encryption=none&security=tls&type=xhttp&mode=auto&host=${encoded(host)}&path=${encoded(gatewayConfig.paths.xhttpObfs)}&xPaddingBytes=${encoded('100-1000')}&scMaxBufferedPosts=30&scStreamUpServerSecs=${encoded('20-80')}&xPaddingObfsMode=1&xPaddingMethod=tokenish&xPaddingPlacement=cookie&xPaddingKey=bm_sv&sessionIDPlacement=cookie&sessionIDKey=bm_uid&sessionIDTable=Base62&sessionIDLength=${encoded('12-20')}&seqPlacement=header&seqKey=X-Request-Id#${encoded(label + ' XHTTP-Obfs')}`
   };
 }
 
@@ -210,7 +220,7 @@ async function networkProbe(url) {
 }
 async function networkInformation(req) {
   if (networkCache && Date.now() - networkCacheAt < NETWORK_CACHE_TTL_MS) {
-    return { ...networkCache, host: publicHost(req), protocol: req.headers['x-forwarded-proto'] || 'http' };
+    return { ...networkCache, host: remoteXray ? remoteXray.host : publicHost(req), protocol: req.headers['x-forwarded-proto'] || 'http' };
   }
   if (networkInflight) return networkInflight;
   networkInflight = (async () => {
@@ -240,12 +250,12 @@ async function refreshNetworkData(req) {
   ]);
   const trace = Object.fromEntries(cloudflareResult.split('\n').filter(line => line.includes('=')).map(line => line.split('=')));
   networkCache = {
-    host: publicHost(req),
+    host: remoteXray ? remoteXray.host : publicHost(req),
     protocol: req.headers['x-forwarded-proto'] || 'http',
-    xray: xray ? 'online' : 'offline',
+    xray: remoteXray ? 'remote' : (xray ? 'online' : 'offline'),
     uptime: Math.floor(process.uptime()),
     runtime: `Node ${process.version} · ${process.platform}/${process.arch}`,
-    inbounds: { vless: 14016, vmess: 23456, trojan: 25432, shadowsocks: 30300, xhttp: 14443, xhttpObfs: 14021 },
+    inbounds: remoteXray ? { remote: `${remoteXray.host}:${remoteXray.port}` } : { vless: 14016, vmess: 23456, trojan: 25432, shadowsocks: 30300, xhttp: 14443, xhttpObfs: 14021 },
     interfaces: Object.keys(os.networkInterfaces()).filter(name => name !== 'lo'),
     publicIp: ipResult.ip || 'unavailable',
     location: trace.loc || 'unknown',
@@ -422,7 +432,7 @@ function openConfig(){const modal=document.querySelector('#config-modal');if(mod
 function initializeConfigModal(){const panel=document.querySelector('#config')&&document.querySelector('#config').closest('.card');const layout=document.querySelector('.layout');if(!panel||document.querySelector('#config-modal'))return;if(layout&&layout.firstElementChild){layout.firstElementChild.remove();const profiles=layout.querySelector('.card');if(profiles)profiles.style.gridColumn='1/-1'}const modal=document.createElement('div');modal.id='config-modal';modal.style='position:fixed;inset:0;z-index:9;display:none;place-items:center;padding:20px;background:rgba(6,12,16,.55)';const inner=document.createElement('div');inner.style='position:relative;width:min(620px,100%);max-height:90vh;overflow:auto;padding:22px;background:var(--surface);border:1px solid var(--stroke);border-radius:18px;box-shadow:0 24px 80px rgba(0,0,0,.6)';const close=document.createElement('button');close.textContent='Close';close.className='secondary';close.style='position:absolute;right:22px;top:22px;width:auto;z-index:20';close.onclick=e=>{e.stopPropagation();modal.style.display='none'};close.type='button';inner.append(close);inner.append(panel);modal.append(inner);modal.onclick=e=>{if(e.target===modal)modal.style.display='none'};document.body.append(modal);const actions=document.querySelector('.actions');if(actions&&!document.querySelector('#config-button')){const button=document.createElement('button');button.id='config-button';button.className='secondary icon-btn';button.setAttribute('aria-label','Configuration');button.title='Configuration';button.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.03-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.03 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1.03z"/></svg>';button.onclick=openConfig;actions.insertBefore(button,actions.firstElementChild)}window.addEventListener('keydown',e=>{if(e.key==='Escape'&&modal.style.display==='grid')modal.style.display='none'})}
 function addXhttpConfig(){const form=document.querySelector('#config');const fields=form&&form.querySelector('.fields');if(!fields||document.querySelector('#xhttp'))return;const label=document.createElement('label');label.textContent='XHTTP path';const input=document.createElement('input');input.id='xhttp';input.required=true;label.append(input);fields.append(label);const label2=document.createElement('label');label2.textContent='XHTTP OBFS path';const input2=document.createElement('input');input2.id='xhttpObfs';input2.required=true;label2.append(input2);fields.append(label2)}
 function addNetworkCard(){if(document.querySelector('#network-card'))return;const layout=document.querySelector('.layout');if(!layout)return;const card=document.createElement('section');card.id='network-card';card.className='card';card.style='margin-bottom:18px';card.innerHTML='<div style="display:flex;justify-content:space-between;align-items:start;gap:12px"><div><h2>Current network information</h2><p class="muted">Live gateway and runtime status</p></div><span id="network-status" class="online">Checking</span></div><div id="network-details" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:14px"></div>';layout.parentNode.insertBefore(card,layout);}
-async function refreshNetwork(){try{const data=await api('/api/network');const details=document.querySelector('#network-details');const status=document.querySelector('#network-status');if(!details)return;status.textContent=data.xray==='online'?'Xray online':'Xray offline';details.innerHTML=[['Public host',data.host],['Transport',data.protocol.toUpperCase()+' / '+(data.port||443)],['Runtime',data.runtime],['Uptime',Math.floor(data.uptime/86400)+'d '+Math.floor(data.uptime%86400/3600)+'h '+Math.floor(data.uptime%3600/60)+'m'],['Inbound ports',Object.values(data.inbounds).join(' · ')],['Interfaces',data.interfaces.join(', ')||'none']].map(([label,value])=>'<div style="padding:11px 12px;border:1px solid var(--stroke);border-radius:8px;background:var(--surface)"><small style="display:block;color:var(--muted);font-size:10px;">'+label+'</small><strong style="display:block;margin-top:4px;font:12px ui-monospace,monospace;word-break:break-word">'+value+'</strong></div>').join('')}catch{}}
+async function refreshNetwork(){try{const data=await api('/api/network');const details=document.querySelector('#network-details');const status=document.querySelector('#network-status');if(!details)return;status.textContent=data.xray==='online'?'Xray online':(data.xray==='remote'?'Remote tunnel (VPS)':'Xray offline');details.innerHTML=[['Public host',data.host],['Transport',data.protocol.toUpperCase()+' / '+(data.port||443)],['Runtime',data.runtime],['Uptime',Math.floor(data.uptime/86400)+'d '+Math.floor(data.uptime%86400/3600)+'h '+Math.floor(data.uptime%3600/60)+'m'],['Inbound ports',Object.values(data.inbounds).join(' · ')],['Interfaces',data.interfaces.join(', ')||'none']].map(([label,value])=>'<div style="padding:11px 12px;border:1px solid var(--stroke);border-radius:8px;background:var(--surface)"><small style="display:block;color:var(--muted);font-size:10px;">'+label+'</small><strong style="display:block;margin-top:4px;font:12px ui-monospace,monospace;word-break:break-word">'+value+'</strong></div>').join('')}catch{}}
 function bindConfigForm(){const form=document.querySelector('#config');if(!form)return;form.onsubmit=async event=>{event.preventDefault();const paths={};for(const key of ['vless','vmess','trojan','ss','xhttp','xhttpObfs'])paths[key]=document.querySelector('#'+key).value;try{const data=await api('/api/config',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({uuid:document.querySelector('#uuid').value,paths})});show(data);document.querySelector('#xhttp').value=data.paths.xhttp;document.querySelector('#xhttpObfs').value=data.paths.xhttpObfs;document.querySelector('#status').textContent='Saved and Xray restarted.'}catch(error){document.querySelector('#status').textContent=error.message}}}
 function arrangeActions(){const actions=document.querySelector('.actions');const logoutButton=actions&&actions.querySelector('button[onclick="logout()"]');if(!actions||!logoutButton)return;for(const id of ['config-button','logs-button','theme']){const button=document.querySelector('#'+id);if(button)actions.insertBefore(button,logoutButton)}}
 function renderLogs(logs){const output=document.querySelector('#logs');if(!output)return;output.textContent=logs.join('\\n');output.scrollTop=output.scrollHeight}
