@@ -45,6 +45,17 @@ const remoteXray = (() => {
   if (!match) return null;
   return { host: match[1], port: Number(match[2]) || 443 };
 })();
+const REMOTE_PATH_DEFAULTS = { vless: '/1d7b0eb8ea', xhttpObfs: '/ecb6011c87' };
+const PATH_ENV = { vless: 'PATH_VLESS', vmess: 'PATH_VMESS', trojan: 'PATH_TROJAN', ss: 'PATH_SS', xhttp: 'PATH_XHTTP', xhttpObfs: 'PATH_XHTTP_OBFS' };
+function effectivePaths(base) {
+  const paths = { ...base };
+  if (remoteXray) for (const key of Object.keys(REMOTE_PATH_DEFAULTS)) paths[key] = REMOTE_PATH_DEFAULTS[key];
+  for (const [key, envName] of Object.entries(PATH_ENV)) {
+    const value = process.env[envName];
+    if (value && validPath(value)) paths[key] = value;
+  }
+  return paths;
+}
 const defaultUuid = '769c35e2-2cad-44db-8df3-784b2d634079';
 const xhttpObfsPath = '/ecb6011c87';
 const configuredConfigFile = process.env.GATEWAY_CONFIG_FILE || path.join(__dirname, 'data', 'gateway-config.json');
@@ -86,6 +97,7 @@ function loadGatewayConfig() {
 }
 
 let gatewayConfig = loadGatewayConfig();
+gatewayConfig = { ...gatewayConfig, paths: effectivePaths(gatewayConfig.paths) };
 function saveGatewayConfig(next) {
   try {
     fs.mkdirSync(path.dirname(configFile), { recursive: true });
@@ -626,7 +638,7 @@ const server = http.createServer(async (req, res) => {
   if (requestPath === '/dashboard' && req.method === 'GET') { if (!authenticated(req)) return res.writeHead(302, { location: '/dashboard/login' }).end(); const page = dashboardPage.replaceAll('EdgeTunnel', 'ZFTunnel by Zhuo Fan').replaceAll('EDGETUNNEL', 'ZFTUNNEL').replaceAll('edgetunnel-theme', 'zftunnel-theme'); return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page); }
   if (requestPath === '/api/logout' && req.method === 'POST') { const token = (req.headers.cookie || '').match(/(?:^|;\s*)dashboard_session=([^;]+)/); if (token) sessions.delete(token[1]); return res.writeHead(204, { 'set-cookie': 'dashboard_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' }).end(); }
   if (requestPath === '/api/config' && req.method === 'GET') { if (!requireAuth(req, res)) return; const uris = buildUris(req); const qr = {}; for (const [key, uri] of Object.entries(uris)) qr[key] = await QRCode.toDataURL(uri, { margin: 1, width: 240 }); return sendJson(res, 200, { ...gatewayConfig, uris, qr }); }
-  if (requestPath === '/api/config' && req.method === 'PUT') { if (!requireAuth(req, res)) return; try { const body = await readBody(req); const pathValues = body.paths && ['vless', 'vmess', 'trojan', 'ss', 'xhttp', 'xhttpObfs'].map(key => body.paths[key]); if (!validUuid(body.uuid) || !body.paths || !pathValues.every(validPath) || new Set(pathValues).size !== pathValues.length) throw new Error('Invalid UUID or paths'); const nextConfig = { uuid: body.uuid.toLowerCase(), paths: body.paths }; saveGatewayConfig(nextConfig); gatewayConfig = nextConfig; restartXray(); recordLog('Gateway configuration updated from dashboard'); const uris = buildUris(req); const qr = {}; for (const [key, uri] of Object.entries(uris)) qr[key] = await QRCode.toDataURL(uri, { margin: 1, width: 240 }); return sendJson(res, 200, { ...gatewayConfig, uris, qr }); } catch (error) { return sendJson(res, 400, { error: error.message }); } }
+  if (requestPath === '/api/config' && req.method === 'PUT') { if (!requireAuth(req, res)) return; try { const body = await readBody(req); const pathValues = body.paths && ['vless', 'vmess', 'trojan', 'ss', 'xhttp', 'xhttpObfs'].map(key => body.paths[key]); if (!validUuid(body.uuid) || !body.paths || !pathValues.every(validPath) || new Set(pathValues).size !== pathValues.length) throw new Error('Invalid UUID or paths'); const nextConfig = { uuid: body.uuid.toLowerCase(), paths: body.paths }; saveGatewayConfig(nextConfig); gatewayConfig = { ...nextConfig, paths: effectivePaths(nextConfig.paths) }; restartXray(); recordLog('Gateway configuration updated from dashboard'); const uris = buildUris(req); const qr = {}; for (const [key, uri] of Object.entries(uris)) qr[key] = await QRCode.toDataURL(uri, { margin: 1, width: 240 }); return sendJson(res, 200, { ...gatewayConfig, uris, qr }); } catch (error) { return sendJson(res, 400, { error: error.message }); } }
   if (requestPath === '/api/logs' && req.method === 'GET') { if (!requireAuth(req, res)) return; return sendJson(res, 200, { logs: runtimeLogs }); }
   if (requestPath === '/api/network' && req.method === 'GET') { if (!requireAuth(req, res)) return; return sendJson(res, 200, await networkInformation(req)); }
   if (requestPath === '/api/traffic' && req.method === 'GET') { if (!requireAuth(req, res)) return; return sendJson(res, 200, traffic); }
